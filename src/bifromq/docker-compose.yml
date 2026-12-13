@@ -1,0 +1,204 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Apache BifroMQ (Incubating)
+    # 4.0.1-incubating is a distributed
+    # MQTT broker (MQTT 3.1, 3.1.1 and
+    # 5.0) run here as a single
+    # standalone node. There is no web
+    # interface: connect an MQTT client
+    # to <NAS>:19068. Packaged
+    # unmodified from the Apache
+    # project's own image
+    # apache/bifromq:4.0.1-incubating
+    # (version-pinned for amd64 and
+    # arm64, verified from the Docker
+    # Hub API), not latest. Licence:
+    # Apache-2.0 (upstream LICENSE
+    # bundled verbatim as
+    # upstream-LICENSE.txt; the image
+    # also carries its NOTICE and
+    # DISCLAIMER). Apache BifroMQ is an
+    # effort undergoing incubation at
+    # the Apache Software Foundation
+    # and is not yet fully endorsed by
+    # the ASF; the name is not used to
+    # endorse this package. The broker
+    # is a heavyweight JVM service: it
+    # is given a 1 GiB memory budget
+    # below and needs about a minute
+    # after start before it accepts
+    # clients, and about 25 seconds to
+    # shut down cleanly.
+    image: apache/bifromq:4.0.1-incubating
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Graceful shutdown measured at
+    # about 23-25 seconds; killing the
+    # broker mid-shutdown corrupts its
+    # write-ahead log and the next
+    # start then fails (verified live),
+    # so allow 90 seconds to stop.
+    stop_grace_period: 90s
+    # All state (retained messages,
+    # durable sessions, inbox and
+    # distribution stores, and the
+    # broker logs under data/logs)
+    # lives in the app data folder on
+    # the NAS; no external database is
+    # needed. Back this folder up and
+    # keep it private: it holds every
+    # retained message payload.
+    # Deleting it resets the broker to
+    # empty.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+    # MQTT over plain TCP only (1883
+    # inside the container) at
+    # <NAS>:19068. The wrapper below
+    # disables the WebSocket, TLS and
+    # HTTP API listeners, and the
+    # internal cluster, RPC and
+    # metrics (9090) ports are not
+    # published.
+    # WARNING: this broker has NO
+    # authentication. BifroMQ ships no
+    # password user store; without a
+    # custom auth plugin it runs its
+    # development-only provider, which
+    # accepts every connection (any
+    # username and password, or none;
+    # verified live) and grants publish
+    # and subscribe on all topics,
+    # including retained messages. The
+    # connection is unencrypted plain
+    # TCP. Anyone who can reach port
+    # 19068 can read, publish and
+    # impersonate any client, so keep
+    # it on a trusted LAN only, never
+    # expose it directly to the
+    # internet or through port
+    # forwarding, and reach it from
+    # outside only through a VPN. If
+    # you need authenticated MQTT, use
+    # a broker package that provides
+    # it instead.
+    ports:
+      - "19068:1883"
+    # No secret is written in this
+    # file and none is needed, because
+    # there is no authentication to
+    # configure (see the warning
+    # above). MEM_LIMIT caps the JVM
+    # sizing the start script derives
+    # (70 percent heap) at a 1 GiB
+    # budget instead of 70 percent of
+    # the whole NAS memory.
+    # Third-party communication: none.
+    # The bundled demo plugin's webhook
+    # auth is not configured, so no
+    # webhook is called; no telemetry
+    # or update check leaves the NAS.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - MEM_LIMIT=1073741824
+      - DATA_DIR=/data
+      - LOG_DIR=/data/logs
+      - no_proxy=127.0.0.1,localhost
+    # Runs as the unprivileged user
+    # 1000:1000 from the first process,
+    # the bifromq user the upstream
+    # image declares (USER bifromq,
+    # uid/gid 1000 in the image
+    # definition); there is no root
+    # phase. Its writes are the data
+    # folder above and its own
+    # standalone.yml in the container.
+    # No privileged mode, host
+    # networking or devices are used.
+    user: "1000:1000"
+    # The image's baked-in
+    # standalone.yml enables the
+    # WebSocket listener (8080) and
+    # the unauthenticated HTTP API
+    # (8091) as well as MQTT. This
+    # wrapper rewrites that one config
+    # file at every start (it is owned
+    # by the bifromq user) to serve
+    # MQTT over TCP on 1883 only, with
+    # the TLS, WebSocket and API
+    # listeners disabled and the
+    # cluster/RPC listeners bound to
+    # loopback inside the container,
+    # then execs the upstream
+    # standalone start script
+    # unchanged. LD_LIBRARY_PATH lets
+    # the Java launcher find its
+    # libjli without /proc.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        export LD_LIBRARY_PATH="$$JAVA_HOME/lib"
+        cat > /home/bifromq/conf/standalone.yml <<'EOF'
+        metricsTags:
+          env: TOS
+        mqttServiceConfig:
+          server:
+            tcpListener:
+              enable: true
+              host: 0.0.0.0
+              port: 1883
+              enableProxyProtocol: false
+            tlsListener:
+              enable: false
+            wsListener:
+              enable: false
+            wssListener:
+              enable: false
+        apiServerConfig:
+          enable: false
+        clusterConfig:
+          env: "TOS"
+          host: 127.0.0.1
+        rpcConfig:
+          host: 127.0.0.1
+        EOF
+        exec ./bin/standalone.sh start -fg
+    # Real probe with the image's own
+    # netcat: send an anonymous MQTT
+    # CONNECT to 127.0.0.1:1883 inside
+    # the container and require a
+    # successful CONNACK (20 02 00 00).
+    # It fails while the broker is
+    # still warming up (CONNACK
+    # refusal 20 02 00 03) and when
+    # nothing listens; both verified
+    # live. The 60 second start period
+    # covers the measured warm-up.
+    healthcheck:
+      test:
+        - CMD
+        - /bin/sh
+        - -c
+        - printf '\020\014\000\004MQTT\004\002\000\036\000\000' | nc -w 3 127.0.0.1 1883 | od -An -tx1 | grep -q '20 02 00 00'
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # Third-party API disclosure: this
+    # package makes no third-party API
+    # calls and sends no data off the
+    # NAS; the demo webhook auth
+    # provider is not configured and
+    # no telemetry is sent. WARNING:
+    # the broker has no authentication
+    # and accepts every MQTT client on
+    # port 19068; trusted LAN only,
+    # never expose it to the internet.
+
+x-app-meta:
+  web:
+    port: 19068
+    protocol: http
